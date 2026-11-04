@@ -550,7 +550,7 @@ function StatusChip() {
   const refreshing = useValue($refreshing)
   const providers = q.data?.providers || []
   const want = useFocusedProvider(q.data?.configured_provider)
-  const p = providers.find(x => x.provider === want)
+  const p = providers.find(x => x.provider === want || (x.aliases || []).includes(want))
   const onClick = () => {
     showPane()
     forceRefresh()

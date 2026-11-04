@@ -34,6 +34,7 @@ PRETTY = {
     "kimi-coding": "Kimi",
     "xai-oauth": "Grok",
     "antigravity-oauth": "Antigravity",
+    "copilot-acp": "Copilot",
     "nous": "Nous Portal",
 }
 
@@ -70,7 +71,12 @@ def _candidates() -> list[str]:
     configured = _configured_provider()
     if configured:
         names.append(configured)
-    names.extend(k for k in EXTRA_FETCHERS if k != "nous" and _pool_key(k))
+    names.extend(k for k in EXTRA_FETCHERS if k not in ("nous", "copilot-acp") and _pool_key(k))
+    try:
+        if _copilot_token():
+            names.append("copilot-acp")
+    except Exception:
+        pass
     try:
         from agent.account_usage import _nous_logged_in
 
@@ -342,9 +348,92 @@ def _fetch_xai() -> Optional[dict]:
     return _extra_doc("xai-oauth", windows, plan=plan)
 
 
+def _copilot_token() -> Optional[str]:
+    """GitHub OAuth token the Copilot CLI saved in Windows Credential Manager for its signed-in user."""
+    import os
+    import re
+    import sys
+
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    import ctypes.wintypes as wt
+    import json
+
+    try:
+        raw = open(os.path.expanduser("~/.copilot/config.json"), encoding="utf-8").read()
+        cfg = json.loads(re.sub(r"^\s*//.*$", "", raw, flags=re.M))
+        user = cfg.get("lastLoggedInUser") or {}
+        host, login = (user.get("host") or "https://github.com").rstrip("/"), user.get("login")
+    except Exception:
+        return None
+    if not login:
+        return None
+
+    class CRED(ctypes.Structure):
+        _fields_ = [("Flags", wt.DWORD), ("Type", wt.DWORD), ("TargetName", wt.LPWSTR), ("Comment", wt.LPWSTR),
+                    ("LastWritten", wt.FILETIME), ("CredentialBlobSize", wt.DWORD),
+                    ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wt.DWORD),
+                    ("AttributeCount", wt.DWORD), ("Attributes", ctypes.c_void_p), ("TargetAlias", wt.LPWSTR),
+                    ("UserName", wt.LPWSTR)]
+
+    adv = ctypes.WinDLL("advapi32")
+    for target in (f"{host}:{login}.copilot-cli", f"{host}:{login}:github.copilot-cli"):
+        p = ctypes.POINTER(CRED)()
+        if not adv.CredReadW(target, 1, 0, ctypes.byref(p)):
+            continue
+        try:
+            blob = bytes(p.contents.CredentialBlob[: p.contents.CredentialBlobSize])
+        finally:
+            adv.CredFree(p)
+        for enc in ("utf-8", "utf-16-le"):
+            try:
+                tok = blob.decode(enc).strip("\x00").strip()
+            except Exception:
+                continue
+            if tok.startswith(("gho_", "ghu_", "github_pat_")):
+                return tok
+    return None
+
+
+def _fetch_copilot() -> Optional[dict]:
+    """GitHub Copilot plan quota: GET api.github.com/copilot_internal/user (what Copilot's own /usage reads).
+    Shows the metered pools (premium requests); unlimited ones (chat, completions) are skipped."""
+    tok = _copilot_token()
+    if not tok:
+        return None
+    import json
+    import urllib.request
+
+    req = urllib.request.Request("https://api.github.com/copilot_internal/user", headers={
+        "Authorization": f"token {tok}", "Accept": "application/json", "User-Agent": "hermes-plan-usage/0.4",
+        "X-GitHub-Api-Version": "2025-04-01"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.load(r)
+    reset = d.get("quota_reset_date_utc") or d.get("quota_reset_date")
+    names = {"premium_interactions": "Premium requests"}
+    windows = []
+    for key, q in (d.get("quota_snapshots") or {}).items():
+        if not isinstance(q, dict) or q.get("unlimited") or q.get("percent_remaining") is None:
+            continue
+        detail = None
+        if q.get("entitlement"):
+            detail = f"{q.get('remaining', 0)} of {q['entitlement']} left"
+            if q.get("overage_permitted"):
+                detail += " · overage allowed"
+        windows.append(_win(f"Monthly · {names.get(key, key.replace('_', ' ').title())}",
+                            100 - float(q["percent_remaining"]), reset, detail))
+    plan = str(d.get("copilot_plan") or "").replace("_", " ").title() or None
+    doc = _extra_doc("copilot-acp", windows, plan=plan) if windows else None
+    if doc:
+        doc["aliases"] = ["copilot", "github-copilot", "copilot-acp", "github-copilot-acp", "copilot-acp-agent"]
+    return doc
+
+
 # Providers Hermes has no (correct) built-in usage fetcher for; these run in place of fetch_account_usage.
 EXTRA_FETCHERS = {"kimi-coding": _fetch_kimi, "minimax-oauth": _fetch_minimax, "nous": _fetch_nous,
-                  "anthropic": _fetch_anthropic, "openai-codex": _fetch_codex, "xai-oauth": _fetch_xai}
+                  "anthropic": _fetch_anthropic, "openai-codex": _fetch_codex, "xai-oauth": _fetch_xai,
+                  "copilot-acp": _fetch_copilot}
 
 
 def _fetch_one(provider: str) -> dict[str, Any]:
