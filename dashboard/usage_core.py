@@ -72,6 +72,8 @@ def _candidates() -> list[str]:
     if configured:
         names.append(configured)
     names.extend(k for k in EXTRA_FETCHERS if k not in ("nous", "copilot-acp") and _pool_key(k))
+    if "kimi-coding" not in names and _kimi_key():
+        names.append("kimi-coding")
     try:
         if _copilot_token():
             names.append("copilot-acp")
@@ -171,18 +173,45 @@ def _extra_doc(provider: str, windows: list, details: Optional[list] = None, pla
             "windows": windows, "details": details or [], "unavailable_reason": None}
 
 
+def _kimi_key() -> Optional[str]:
+    """Pool first; else KIMI_API_KEY / KIMI_CODING_API_KEY from the process env or Hermes' .env (the pool
+    row is env-sourced, and a pool read can come back empty inside the serve process)."""
+    import os
+
+    key = _pool_key("kimi-coding")
+    if key:
+        return key
+    for name in ("KIMI_API_KEY", "KIMI_CODING_API_KEY"):
+        if os.environ.get(name, "").strip():
+            return os.environ[name].strip()
+    try:
+        from hermes_constants import get_hermes_home
+
+        for line in (get_hermes_home() / ".env").read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() in ("KIMI_API_KEY", "KIMI_CODING_API_KEY") and v.strip():
+                return v.strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return None
+
+
+_KIMI_WINDOW_LABELS = {"limit_5h": "Current session", "limit_7d": "Current week",
+                       "limit_month_total": "Monthly", "limit_month_code": "Monthly · Code"}
+
+
 def _fetch_kimi() -> Optional[dict]:
     """Kimi Code plan: GET api.kimi.com/coding/v1/usages (undocumented; what Kimi CLI's /usage reads)."""
-    key = _pool_key("kimi-coding")
+    key = _kimi_key()
     if not key:
         return None
     body = _http_json("https://api.kimi.com/coding/v1/usages", key)
     windows = []
     ratios = body.get("usages") or {}
     if ratios:
-        for k, label in (("limit_5h", "Current session"), ("limit_7d", "Current week")):
-            r = ratios.get(k)
+        for k, r in ratios.items():  # every window Kimi reports: 5h, 7d, monthly total/code, …
             if isinstance(r, dict) and r.get("used_ratio") is not None:
+                label = _KIMI_WINDOW_LABELS.get(k) or k.removeprefix("limit_").replace("_", " ").title()
                 windows.append(_win(label, float(r["used_ratio"]) * 100, r.get("reset_time")))
     else:  # older response shape: counts
         def pct(d):
